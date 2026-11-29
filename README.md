@@ -13,6 +13,7 @@ this is *small*. as of the time of writing, this `cloc`s in at 63 lines of shell
 * any POSIX-capable shell
 * A handful of basic utilities such as `findfs` or `blkid`, and a set of coreutils in general
 * sometimes `util-linux` (read below)
+* cryptsetup if you intend on mounting LUKS devices
 
 # Usage
 
