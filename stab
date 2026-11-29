@@ -125,6 +125,12 @@ status=0
 for entry_file in "$conf_dir"/* ; do
     [ -e "$entry_file" ] || continue # empty dir, the glob remains literal
 
+    # run-parts styl enames only so package manager leftovers (like file.new via bpm)
+    # don't fuck with this by running invalid configs
+    case ${entry_file##*/} in
+        *[![:alnum:]_-]*) printf '%s\n' "stab: ignored: $entry_file" >&2; continue ;;
+    esac
+
     # never source a file that fails the check, skip it and error
     is_trusted "$entry_file" - || { printf '%s\n' "stab: unsafe, skipped: $entry_file" >&2; status=1; continue; }
     (mount_entry "$entry_file") || { printf '%s\n' "stab: failed: $entry_file" >&2; status=1; }
