@@ -1,0 +1,134 @@
+#!/bin/sh
+
+# default word splitting enforced
+unset IFS
+conf_dir=/etc/mnt.d # mount scripts dir
+
+# is_trusted PATH TYPE
+# this will return 0 if PATH is of TYPE ('d' dir, '-' regular file),
+# is owned by uid 0, and has no group/other write bit
+is_trusted() {
+    # ls -ldn is the only portable way i could find to read mode and owner
+    # (stat is different between gnu/busybox/toybox/bsd, naturally)
+    #
+    # globbing is disabled while splitting output into fields, so like
+    # $1=TYPE $2=mode $3=links $4=uid ...
+    set -f
+    set -- "$2" $(ls -ldn -- "$1" 2>/dev/null)
+    set +f
+
+    # mode is e.g. drwxr-xr-x
+    # char 6 is group write, char 9 is other write
+    # an optional trailing . (selinux bullshit) is acceptable
+    # + isn't becuase an acl could grant write access
+    # the mode bits do not show
+    # (busybox ls never prints the +, so acls go unnoticed there)
+    #
+    # this is all the security i think is needed to prevent
+    # shell injection
+    case $2 in
+        "$1"????[!w]??[!w]? | "$1"????[!w]??[!w]?.)
+            [ "$4" = 0 ]
+        ;;
+        *) false ;;
+    esac
+}
+
+# resolve_dev SPEC, prints the device node for UUID/LABEL/PARTUUID/PARTLABEL
+# or print SPEC unchanged for stuff like paths, proc, tmpfs, host:/, etc
+resolve_dev() {
+    case $1 in
+        UUID=* | LABEL=* | PARTUUID=* | PARTLABEL=*) ;;
+        *) printf '%s\n' "$1"; return ;;
+    esac
+
+    # attempting to use findfs first (busybox and util-linux both work)
+    # and then util-linux blkid and then the busybox/toybox blkid
+    findfs "$1" 2>/dev/null || blkid -l -o device -t "$1" 2>/dev/null ||
+        blkid 2>/dev/null | while IFS= read -r blkid_line; do
+            case $blkid_line in
+                *" ${1%%=*}=\"${1#*=}\""*) printf '%s\n' "${blkid_line%%:*}" ;;
+            esac
+        done
+}
+
+# mount_entry FILE, unlock and mount whatever FILE describes,
+# this is done in a subshell so that one files vars and failures dont
+# leak into the next if any
+# $1 is used for the filename since a sourced file cant change it
+mount_entry() {
+    # clear everything out explicitly
+    unset dev dir type opts fsck luks luks_name luks_key luks_header luks_discard swap_pri
+    . "$1" || return # there is potential shell injection here but file perms and all
+
+    # unlock luks, the mapper name defaults to the filename
+    # skips if already unlocked
+    [ "$luks" ] && {
+        mapper_name=${luks_name:-${1##*/}}
+        [ -e "/dev/mapper/${mapper_name}" ] || cryptsetup ${luks_key:+-d "$luks_key"} \
+            ${luks_header:+--header "$luks_header"} ${luks_discard:+--allow-discards} \
+            luksOpen "$(resolve_dev "$luks")" "$mapper_name" || return
+
+        # mount the unlocked thing unless dev= points somewhere else
+        dev=${dev:-/dev/mapper/$mapper_name}
+    }
+
+    # no dev at all so unlock only
+    [ "$dev" ] || return 0
+    dev=$(resolve_dev "$dev") && [ "$dev" ] || return
+
+    # swap, skip if already active
+    # swap_pri sets prio
+    [ "$type" = swap ] && {
+        while read -r swap_dev _; do
+            [ "$swap_dev" = "$dev" ] && return 0
+        done < /proc/swaps
+
+        swapon ${swap_pri:+-p "$swap_pri"} "$dev"
+        return
+    }
+
+    # no specified dir means nothing else needs to happen because no mount
+    [ "$dir" ] || return 0
+
+    # skip if something else is already mounted at $dir
+    # field 2 of /proc/mounts is the mountpoint with spaces around it
+    # paths that have spaces are escaped there, never match, and just get a second
+    # mount attempt that shouldnt actually do shit
+    case " $(cat /proc/mounts 2>/dev/null) " in
+        *" $dir "*) return 0 ;;
+    esac
+
+    # fsck exit codes 0-3 mean clean or repaired, 4 and up mean errors
+    # so anything that errored shouldnt be mounted
+    [ "$fsck" ] && {
+        fsck -p ${type:+-t "$type"} "$dev"
+        [ $? -lt 4 ] || return
+    }
+
+    mkdir -p "$dir" &&
+        mount ${type:+-t "$type"} ${opts:+-o "$opts"} "$dev" "$dir"
+}
+
+# check the config dir and every parent up to /
+# if any users other than root could add/replace/rename files anywhere
+# in that path, sourcing them is unsafe so refuse to do anything
+check_dir=$conf_dir
+while :; do
+    is_trusted "${check_dir:-/}" d || { printf '%s\n' "stab: unsafe: ${check_dir:-/}" >&2; exit 1; }
+    [ "$check_dir" ] || break # just checked /
+    check_dir=${check_dir%/*} # /etc/mnt.d -> /etc -> '' (checked as /)
+done
+
+status=0
+# the glob is sorted so 10-* runs before 20-*, for example
+for entry_file in "$conf_dir"/* ; do
+    [ -e "$entry_file" ] || continue # empty dir, the glob remains literal
+
+    # never source a file that fails the check, skip it and error
+    is_trusted "$entry_file" - || { printf '%s\n' "stab: unsafe, skipped: $entry_file" >&2; status=1; continue; }
+    (mount_entry "$entry_file") || { printf '%s\n' "stab: failed: $entry_file" >&2; status=1; }
+done
+
+# nonzero if anything skipped or failed (on basix this should drop into recovery)
+exit "$status"
