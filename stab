@@ -102,6 +102,11 @@ mount_entry() {
     # fsck exit codes 0-3 mean clean or repaired, 4 and up mean errors
     # so anything that errored shouldnt be mounted
     [ "$fsck" ] && {
+        # fsck reads fstab always, busybox complains when there isn't one
+        # this is a bit of a hack, but /proc/self/mounts reads as an fstab
+        # in both busybox and util-linux, this is to silence "errors"
+        # this shouldnt leak
+        [ -e /etc/fstab ] || { FSTAB_FILE=/proc/self/mounts; export FSTAB_FILE; }
         fsck -p ${type:+-t "$type"} "$dev"
         [ $? -lt 4 ] || return
     }
